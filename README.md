@@ -1,45 +1,69 @@
-# 用 Gemini / AI Agent 接管 Google Colab A100：一键部署 Qwen4-35B-A3B-Uncensored（512K 上下文 + 103 tok/s）
+![Antigravity & Gemini × Google Colab A100 封面](./images/header_5_2.jpg)
 
-> **X（Twitter）Thread 串推文案 + 配图排版指南**（可直接分段复制发布）
+# 别只用网页版 Gemini 了！用 AI Agent 接管 Google Colab A100，一键部署 Qwen4-35B-A3B（512K 上下文 + 103 tok/s）
+
+很多人开通了 **Google AI Pro** 会员后，平时只用来在网页上跟 Gemini 聊天，其实你白白浪费了里面最值钱的两项开发者算力福利：
+
+1. **每月赠送 200 个 Google Colab 计算单元（Compute Units）**：可以直接白嫖云端 **NVIDIA A100 80GB** 或 **L4 24GB**，200 单元足够跑十几个小时的 A100 或 40+ 小时的 L4。
+2. **每月赠送 \$10 Google Cloud / Gemini API 抵扣金**：在 Google AI Studio 绑定结算后每月自动到账，有效期 12 个月。
+
+更香的是，Google 官方推出了命令行工具 **`google-colab-cli`**。这意味着我们完全不需要在浏览器里打开 Notebook 手动点点点——**直接让本地的 AI Agent（Gemini / Antigravity / Claude Code / Codex）通过命令行自动申请 A100、拉取模型、启动推理服务、暴露公网 API，甚至用完自动关机停费！**
+
+本文手把手带你跑通这套流程，实测在 Colab A100 80GB 上部署 **Qwen4-35B-A3B-Uncensored**，稳开 **512K 超长上下文**，生成速度高达 **103 tokens/s**，并附上我们踩遍全网的真实避坑清单。
 
 ---
 
-## 1/8 · 开头 Hook（建议配图 1：架构总览图）
+## 一、整体架构与推理引擎选型（为什么选 `llama.cpp`？）
 
 ![Colab A100 部署 Qwen4-35B-A3B 架构总览](./images/architecture.jpg)
 
-开通 **Google AI Pro** 后，别只用网页版 Gemini！
-它每月还送 **200 个 Colab 计算单元 + \$10 Gemini API 额度**。
+**Qwen4-35B-A3B** 是 MoE（混合专家）架构，总参数 35B，但每个 Token 仅激活 **3B 参数**，原生支持 1M 上下文，非常适合高并发与超长文本推理。
 
-配合 Google 官方新出的 `google-colab-cli`，我让 AI Agent（Gemini / Antigravity / Claude Code）直接接管 Colab A100 80GB，一键部署 **Qwen4-35B-A3B-Uncensored**（512K 上下文 + OpenAI API），实测输出 **103 tokens/s**！
+在动手之前，我们把主流推理引擎在 Colab（Python 3.13 + CUDA）上全测了一遍，结论非常明确：
 
-保姆级流程 + 血泪避坑指南 🧵👇
+| 推理引擎 | 实测结果 | 原因说明 |
+| :--- | :--- | :--- |
+| **`llama.cpp`** | **✅ 唯一实测稳跑** | 支持 GGUF 量化、支持 512K KV Cache 量化、支持 L4 显存+内存混合卸载，A100 跑 **103 tok/s** |
+| **`vLLM`** | ❌ 暂不兼容 | 当前版本在 Colab 加载 `qwen4_moe` FP8 权重时易报 `Engine core initialization failed` |
+| **`SGLang`** | ❌ 依赖编译失败 | 依赖的 `outlines_core` 在 Colab Python 3.13 环境下缺少预编译 wheel |
+| **`Basalt`** | ❌ 硬件不符 | 仅支持 NVIDIA Blackwell（RTX 50 系），Colab 的 A100/L4 不支持 |
+
+所以现阶段在 Colab 上部署 Qwen4，**`llama.cpp` + `AD-Q4_K_M`（GGUF）就是最稳、最快的选择**。
 
 ---
 
-## 2/8 · Step 1：本地安装官方 Colab CLI
+## 二、保姆级部署流程
 
-不需要开浏览器点点点，全靠官方终端工具 `google-colab-cli` 让 Agent 自动操控：
+### Step 1：本地安装官方 `google-colab-cli` 并授权
+
+首先在本地 Mac/Linux 终端安装 Google 官方 CLI 工具：
 
 ```bash
 uv tool install google-colab-cli
-# 首次运行触发 Google OAuth 登录，并查看赠送额度
-colab usage
+# 或者 pip install google-colab-cli
 ```
 
-⚠️ **macOS 必坑**：如果报 `SSL: CERTIFICATE_VERIFY_FAILED`，先导入 certifi 证书变量：
+首次运行 `colab usage`，终端会打印一个 Google OAuth 授权链接。在浏览器打开并用开通了 **Google AI Pro** 的账号登录授权，把授权码粘回终端即可看到额度：
 
 ```bash
-export SSL_CERT_FILE=$(python3 -c 'import certifi; print(certifi.where())' 2>/dev/null || ls ~/.local/share/uv/tools/google-colab-cli/lib/python*/site-packages/certifi/cacert.pem | head -n 1)
+colab usage
+# Current balance: 200.00 compute units
+# Usage rate: 0.00/hr
+# Active assignments: 0
 ```
+
+> ⚠️ **macOS 必坑**：如果执行 `colab` 命令报 `SSL: CERTIFICATE_VERIFY_FAILED`，先导出 `certifi` 证书路径：
+> ```bash
+> export SSL_CERT_FILE="$(python3 -c 'import certifi; print(certifi.where())' 2>/dev/null || ls ~/.local/share/uv/tools/google-colab-cli/lib/python*/site-packages/certifi/cacert.pem | head -n 1)"
+> ```
 
 ---
 
-## 3/8 · Step 2：申请 A100 / L4 云端算力（建议配图 2：终端与性能实测图）
+### Step 2：申请 A100 80GB（含 503 重试与 L4 降级）
 
 ![Colab CLI 终端与 103.5 tok/s 性能实测](./images/dashboard.jpg)
 
-用 CLI 一键拉起带高内存的 A100 80GB 实例（建议始终用 `-s` 指定会话名）：
+A100 属于高需求卡，海外高峰期偶发 `HTTP 503` 资源紧张。建议用 `-s llm` 指定固定会话名，并循环重试 3 次：
 
 ```bash
 for i in 1 2 3; do
@@ -48,15 +72,14 @@ for i in 1 2 3; do
 done
 ```
 
-💡 高峰期 A100 偶发 `503` 没卡，可以降级用 `--gpu L4`（24GB 显存 + 53GB 内存，每小时仅耗 ~4.8 单元，比 A100 的 13.1 单元省三分之二）。
+* **A100 80GB（High-RAM）**：配 **167GB 内存 + 236GB 磁盘**，消耗约 `13.10` 单元/小时，性能拉满。
+* **L4 24GB 降级方案**：如果实在抢不到 A100，可以改用 `colab new -s llm --gpu L4`，每小时仅消耗约 `4.8` 单元（省近三分之二），配合 `-ngl 22` 把部分层自动卸载到 53GB 系统内存里照样能跑。
 
 ---
 
-## 4/8 · Step 3：准备 `llama.cpp` CUDA 引擎
+### Step 3：准备 `llama.cpp` CUDA 引擎（一次编译，终身 0 秒复用）
 
-为什么选 `llama.cpp`？实测 Qwen4 MoE 新架构在部分推理框架上容易因依赖或适配器报错，**`llama.cpp` 是目前最稳、且唯一同时兼容 A100 和 L4 混合显存的选择**。
-
-首次在 Colab 上编译 CUDA 版（约 10–15 分钟）：
+在 Colab 上首次从零编译 CUDA 版 `llama-server` 大约需要 **10–15 分钟**（只编译 `llama-server` 目标）：
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/llama.cpp && cd llama.cpp
@@ -64,13 +87,29 @@ cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80 -DLLAMA_CURL=OFF
 cmake --build build --config Release -j$(nproc) --target llama-server
 ```
 
-⚡ **提速秘诀**：编完后把 `build/bin` 打包成 `llama-bin.tar.gz`（仅 ~64 MB）存好，下次重开切成 8MB 小块 `colab upload` 秒传解压，**0 秒编译**！
+⚡ **提速秘诀（把后续开机压到 4 分钟）**：
+编译完成后，把 `/content/llama.cpp/build/bin` 打包成 `llama-bin.tar.gz`（压缩后仅约 **64 MB**）存到本地或 NAS。下次重开 Colab 时，用 `split -b 8m` 切成 8MB 小块分片上传再合并解压，**直接 0 秒跳过编译**：
+
+```bash
+# 本地切分并分片上传（避免单次 64MB 触发 WebSocket 上传超时）
+rm -rf /tmp/llama_parts && mkdir -p /tmp/llama_parts
+split -b 8m llama-bin.tar.gz /tmp/llama_parts/part_
+for f in /tmp/llama_parts/part_*; do
+  colab upload -s llm "$f" "/content/$(basename "$f")" || exit 1
+done
+
+# 远端合并解压
+colab exec -s llm << 'EOF'
+import subprocess
+subprocess.run('cat /content/part_* > /content/llama-bin.tar.gz && mkdir -p /content/llama.cpp/build && tar -xzf /content/llama-bin.tar.gz -C /content/llama.cpp/build && rm -f /content/part_*', shell=True, check=True)
+EOF
+```
 
 ---
 
-## 5/8 · Step 4：高速拉取 Qwen4-35B-A3B-Uncensored
+### Step 4：高速拉取 `Qwen4-35B-A3B-Uncensored`
 
-Colab 机房带宽极高，拉 `AD-Q4_K_M`（约 36–39 GB）只要 3 分半钟：
+Colab 机房出口带宽极快，拉取 `AD-Q4_K_M`（两个分片共约 36–39 GB）通常只需要 **3 分半钟**：
 
 ```bash
 pip install -q -U "huggingface_hub[hf_xet]"
@@ -80,13 +119,13 @@ HF_XET_HIGH_PERFORMANCE=1 hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \
   --local-dir /content/models
 ```
 
-⚠️ **避坑**：别用宽泛的 `--include "*Q4_K_M*"`！仓库子目录常有重复备份，通配符会多下 70GB+ 撑爆磁盘。
+> ⚠️ **避坑**：千万别直接用 `--include "*Q4_K_M*"` 这种宽泛通配符！很多 Hugging Face 仓库的子目录里还放了历史备份或单文件版本，通配符会让你一次性多下 70GB+ 直接撑爆磁盘。务必先用 HF API 查出精确文件名再下载。
 
 ---
 
-## 6/8 · Step 5：启动 512K 上下文服务 + 公网穿透
+### Step 5：启动 512K 上下文服务 + Cloudflare 公网穿透
 
-用 `llama-server` 启动 OpenAI 兼容接口（A100 80GB 全塞显存 + KV 量化稳开 512K）：
+用 `llama-server` 启动 OpenAI 兼容接口（A100 80GB 全塞显存 + Flash Attention + KV Cache `q4_0` 量化稳开 **512K 上下文**）：
 
 ```bash
 /content/llama.cpp/build/bin/llama-server \
@@ -96,9 +135,7 @@ HF_XET_HIGH_PERFORMANCE=1 hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF \
   --port 18080 --host 127.0.0.1
 ```
 
-> 如果是 **L4 24GB**，把参数改成 `-ngl 22 -c 65536 -fa on -ctk q4_0 -ctv q4_0` 自动卸载部分层到系统内存。
-
-再用 `cloudflared` 映射公网 HTTPS 地址（免注册）：
+再用 `cloudflared`（免注册）把 `18080` 端口映射成临时公网 HTTPS 地址：
 
 ```bash
 curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /content/cloudflared
@@ -106,30 +143,42 @@ chmod +x /content/cloudflared
 /content/cloudflared tunnel --url http://127.0.0.1:18080 --no-autoupdate
 ```
 
-拿到 `https://xxx.trycloudflare.com`，后面加 `/v1` 就能直接填进任何 AI 客户端！
+终端会输出一个 `https://xxx.trycloudflare.com` 网址：
+* **浏览器直接使用**：直接打开网址就是内置的 Web 聊天界面（右上角 Settings 填入 API Key 即可）。
+* **接入任何 AI 客户端 / Agent**：Base URL 填 `https://xxx.trycloudflare.com/v1`，API Key 填你设定的密钥。
 
 ---
 
-## 7/8 · 血泪踩坑总结，必看 ⚠️（建议配图 3：避坑清单卡片）
+## 三、实测性能数据
+
+在 **Colab A100 80GB** 上对上述服务进行真实压测：
+* **短对话生成速度**：**103.51 tokens/s**
+* **超长上下文（44.8 万 tokens）生成速度**：依然稳定在 **72.31 tokens/s**，Prompt 处理速度 **2,679–2,930 tokens/s**（且多轮命中前缀缓存后只需 **0.3 秒**即可开始输出）。
+
+---
+
+## 四、实测踩坑红线（6 条血泪总结）
 
 ![Colab 部署 LLM 五大避坑要点](./images/pro_tips.jpg)
 
-折腾完总结的 5 条核心避坑点：
-
-1. **端口避坑**：Colab 占用了 `8080`，千万别用 8080，改用 `18080`。
-2. **接 Agent 必加 `--jinja`**：不加的话客户端一发复杂工具 JSON Schema，模型就会吐 1 个 token 直接罢工。
-3. **防自动回收**：别用 `nohup ... &` 后退出 `colab exec`，Kernel 变 `IDLE` 后过一会儿会被回收！要前台 `--timeout 0` 定期打印心跳保活。
-4. **客户端 `maxTokens` 设 16384+**：Qwen4 默认带思考过程，设太小会被截断。
-5. **安全与省钱**：公网隧道务必加 `--api-key` 防爬虫盗刷；不用时立刻执行 `colab stop -s llm` 关机停费！
+1. **端口避坑**：Colab 后端自身占用了 `8080` 端口，启动 `llama-server` 务必改用 `18080` 等非冲突端口。
+2. **接 Agent 必加 `--jinja`**：如果不加 `--jinja`，一旦客户端发来带复杂工具（`tools`）的 JSON Schema，模型会直接吐 1 个 token 就异常中止。
+3. **防自动回收（最重要）**：不要用 `nohup ... &` 拉起服务后就退出 `colab exec`！退出后 Jupyter Kernel 变为 `IDLE`，Colab 后端通常会在 60–90 分钟内判定挂机并回收虚拟机。长时运行请使用 `colab exec -s llm --timeout 0` 在前台保持连接并每 20 秒打印一次心跳。
+4. **严禁在 Colab 内用 `rclone` / `aria2c` 大流量外发**：容易触发 Colab 反滥用策略导致 VM 被秒注销。
+5. **客户端 `maxTokens` 设在 `16384+`**：Qwen4 默认带思考过程（`reasoning_content`），如果客户端单次输出上限设太小（如 1024/2048），思考还没结束就会被截断。如果不需要思考，可在服务端加 `--chat-template-kwargs '{"enable_thinking":false}'`。
+6. **公网防盗刷与用完关机**：公网隧道务必加 `--api-key` 防止被 CT Log 爬虫扫到盗刷；不用时立刻执行 `colab stop -s llm && colab usage` 确认归零停费。
 
 ---
 
-## 8/8 · 终极玩法：沉淀成 Agent Skill 🤖
+## 五、终极玩法：沉淀成 Agent Skill 🤖
 
-把上面这套命令、避坑参数和心跳脚本写进一个标准的 `SKILL.md`（放在 `~/.agents/skills/colab-llm-server/SKILL.md`）。
+把上面这一整套申请机器、分片传包、拉取模型、心跳保活和关机停费的流程写成一个标准的 `SKILL.md`（放在 `~/.agents/skills/colab-llm-server/SKILL.md`）。
 
-以后不管是 **Gemini、Antigravity、Claude Code 还是 Cursor**，只要一句：
+以后无论你用 **Antigravity、Gemini、Claude Code、Codex 还是 Cursor**，只要对它说一句：
 
-> “用 Colab Skill 帮我开一台机器跑 Qwen4，把 API 地址发我。”
+> “按 `colab-llm-server` Skill 帮我开一台 A100 跑 Qwen4，把 API 地址发我。”
 
-Agent 就会自己申请显卡、传二进制包、拉权重、保活隧道，喝杯咖啡回来直接开聊！
+Agent 就会全自动在后台完成所有操作，几分钟后直接把可用网址递到你手上！
+
+📦 **完整图文教程 & 脱敏版 Agent Skill 已开源到 GitHub**：  
+https://github.com/Jonh3366/colab-qwen4-guide
